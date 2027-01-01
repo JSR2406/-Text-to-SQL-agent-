@@ -1,8 +1,66 @@
 import google.generativeai as genai
-import os
-from typing import Optional, List, Dict, Any
+from typing import List, Dict, Any
 import sqlite3
+import re
+import time
+from contextlib import closing
+from pathlib import Path
 import json
+
+
+# The model cannot change these limits. SQLite is the enforcement boundary.
+MAX_ROWS = 500
+MAX_QUERY_SECONDS = 2.0
+MAX_SQL_BYTES = 16_384
+MAX_VALUE_BYTES = 256 * 1024
+MAX_RESULT_BYTES = 1024 * 1024
+READ_FUNCTIONS = frozenset("""
+    abs avg char coalesce count date datetime format glob group_concat
+    hex ifnull instr julianday length like likelihood likely lower ltrim
+    max min nullif printf quote replace round rtrim strftime substr substring
+    sum time total trim typeof unicode unixepoch unlikely upper
+    row_number rank dense_rank lag lead first_value last_value nth_value
+    ntile percent_rank cume_dist
+""".split())
+
+
+def _open_read_only(path: str) -> sqlite3.Connection:
+    # as_uri correctly escapes filenames containing '?', '#', or spaces.
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
+                           timeout=0.1)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA trusted_schema=OFF")
+        # Limit individual values, SQL length, and overly complex expressions.
+        # setlimit is available in Python 3.11+.
+        if hasattr(conn, "setlimit"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 100)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _authorize(action, arg1, arg2, database, source):
+    # Default-deny, including writes, DDL, PRAGMA, ATTACH, transactions,
+    # extension loading, unknown functions and metadata/virtual-table calls.
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_READ:
+        if database in (None, "main") and not (arg1 or "").lower().startswith("sqlite_"):
+            return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() in READ_FUNCTIONS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def _local_answer(data: List[Dict]) -> str:
+    if not data:
+        return "No results found for your query."
+    return f"Returned {len(data)} row(s). See the results table for details."
 
 
 class SQLGenerator:
@@ -13,39 +71,26 @@ class SQLGenerator:
         self.schema_cache = None
     
     def get_database_schema(self) -> str:
-        """Get the database schema as a string for context."""
-        if self.schema_cache:
+        """Get column metadata, never sample values or default expressions."""
+        if self.schema_cache is not None:
             return self.schema_cache
-        
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Get all tables
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
-        tables = cursor.fetchall()
-        
-        schema_parts = []
-        for table in tables:
-            table_name = table[0]
-            cursor.execute(f"PRAGMA table_info({table_name});")
-            columns = cursor.fetchall()
-            
-            col_info = []
-            for col in columns:
-                col_info.append(f"  {col[1]} {col[2]}")
-            
-            schema_parts.append(f"TABLE {table_name}:\n" + "\n".join(col_info))
-            
-            # Get sample data
-            cursor.execute(f"SELECT * FROM {table_name} LIMIT 3;")
-            samples = cursor.fetchall()
-            if samples:
-                schema_parts.append(f"Sample data: {samples}")
-        
-        conn.close()
+        with closing(_open_read_only(self.db_path)) as conn:
+            tables = conn.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' "
+                "AND name NOT GLOB 'sqlite_*' ORDER BY name"
+            ).fetchall()
+            schema_parts = []
+            for (table_name,) in tables:
+                # Bound parameters avoid identifier interpolation, including
+                # unusual table names. Never select rows from user tables.
+                columns = conn.execute(
+                    "SELECT name, type FROM pragma_table_info(?)", (table_name,)
+                ).fetchall()
+                col_info = [f"  {json.dumps(name)} {json.dumps(kind)}" for name, kind in columns]
+                schema_parts.append(f"TABLE {json.dumps(table_name)}:\n" + "\n".join(col_info))
         self.schema_cache = "\n\n".join(schema_parts)
         return self.schema_cache
-    
+
     def generate_sql(self, user_question: str, document_context: str = "") -> Dict[str, Any]:
         """Generate SQL query from natural language question."""
         schema = self.get_database_schema()
@@ -61,7 +106,7 @@ DATABASE SCHEMA:
 USER QUESTION: {user_question}
 
 RULES:
-1. Return ONLY the SQL query, no explanations
+1. Return ONLY one read-only SELECT or WITH ... SELECT query, no explanations
 2. Use only tables and columns defined in the schema
 3. Use proper SQLite syntax
 4. If the question cannot be answered with the available schema, return "ERROR: Cannot answer with current schema"
@@ -99,47 +144,55 @@ SQL QUERY:"""
             }
     
     def execute_query(self, sql: str) -> Dict[str, Any]:
-        """Execute SQL query and return results."""
+        """Execute exactly one bounded read-only query; fail closed."""
         try:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            cursor.execute(sql)
-            
-            if sql.strip().upper().startswith("SELECT"):
-                rows = cursor.fetchall()
-                columns = [description[0] for description in cursor.description]
-                data = [dict(row) for row in rows]
-                conn.close()
-                return {
-                    "success": True,
-                    "data": data,
-                    "columns": columns,
-                    "row_count": len(data),
-                    "error": None
-                }
-            else:
-                conn.commit()
-                affected = cursor.rowcount
-                conn.close()
-                return {
-                    "success": True,
-                    "data": [],
-                    "columns": [],
-                    "row_count": affected,
-                    "error": None,
-                    "message": f"Query executed successfully. {affected} rows affected."
-                }
-        except Exception as e:
+            if not isinstance(sql, str) or len(sql.encode("utf-8")) > MAX_SQL_BYTES:
+                raise ValueError("SQL query is invalid or too long.")
+            # Accept comments before SELECT/CTE, but reject other statement
+            # types. This is an early usability check, not the safety boundary.
+            leading = re.sub(r"\A(?:\s|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*", "", sql)
+            if not re.match(r"(?i)(SELECT|WITH)\b", leading):
+                raise ValueError("Only one read-only SELECT query is permitted.")
+            with closing(_open_read_only(self.db_path)) as conn:
+                deadline = time.monotonic() + MAX_QUERY_SECONDS
+                conn.row_factory = sqlite3.Row
+                conn.set_authorizer(_authorize)
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                # execute(), never executescript(), rejects multiple statements.
+                cursor = conn.execute(sql)
+                if cursor.description is None:
+                    raise ValueError("Only read-only result queries are permitted.")
+                columns = [column[0] for column in cursor.description]
+                data = []
+                result_bytes = 0
+                for row in cursor:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Query timed out.")
+                    if len(data) == MAX_ROWS:
+                        raise ValueError(f"Query exceeds {MAX_ROWS} rows. Add a LIMIT or filter.")
+                    record = dict(row)
+                    result_bytes += len(json.dumps(record, default=str).encode("utf-8"))
+                    if result_bytes > MAX_RESULT_BYTES:
+                        raise ValueError("Query results exceed the size limit. Narrow your query.")
+                    data.append(record)
             return {
-                "success": False,
-                "data": [],
-                "columns": [],
-                "row_count": 0,
-                "error": f"Error executing query: {str(e)}"
+                "success": True, "data": data, "columns": columns,
+                "row_count": len(data), "error": None,
             }
-    
-    def answer_question(self, user_question: str, document_context: str = "") -> Dict[str, Any]:
+        except (ValueError, sqlite3.Error) as exc:
+            # Don't expose filesystem details or database errors containing SQL.
+            if isinstance(exc, ValueError):
+                message = str(exc)
+            elif getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                message = "Query timed out."
+            else:
+                message = "Query rejected or could not be executed. Use one read-only SELECT."
+            return {
+                "success": False, "data": [], "columns": [], "row_count": 0,
+                "error": message,
+            }
+
+    def answer_question(self, user_question: str, document_context: str = "", *, allow_result_sharing: bool = False) -> Dict[str, Any]:
         """Complete flow: generate SQL, execute, and return natural language answer."""
         # Generate SQL
         sql_result = self.generate_sql(user_question, document_context)
@@ -160,7 +213,8 @@ SQL QUERY:"""
             }
         
         # Generate natural language answer
-        answer = self.generate_answer(user_question, sql, exec_result["data"], document_context)
+        answer = self.generate_answer(user_question, sql, exec_result["data"], document_context,
+                                      allow_result_sharing=allow_result_sharing)
         
         return {
             "success": True,
@@ -172,10 +226,10 @@ SQL QUERY:"""
             "error": None
         }
     
-    def generate_answer(self, question: str, sql: str, data: List[Dict], document_context: str = "") -> str:
+    def generate_answer(self, question: str, sql: str, data: List[Dict], document_context: str = "", *, allow_result_sharing: bool = False) -> str:
         """Generate natural language answer from query results."""
-        if not data:
-            return "No results found for your query."
+        if not data or not allow_result_sharing:
+            return _local_answer(data)
         
         doc_section = f"\nDOCUMENT CONTEXT:\n{document_context}\n" if document_context and document_context != "No documents uploaded." else ""
         
