@@ -226,7 +226,7 @@ def render_main_content():
         ### Features
         - 🤖 **Natural Language to SQL**: Ask questions in plain English
         - 📄 **Document Context**: Upload documents to enhance query understanding
-        - ⚡ **Instant Execution**: Queries run directly on your SQLite database
+        - ⚡ **Instant Execution**: Bounded read-only queries run on your SQLite database
         - 💬 **Smart Answers**: Get natural language explanations of results
         - 📊 **Data Visualization**: View results as tables with export options
         - 🕐 **Query History**: Track and reuse previous queries
@@ -240,11 +240,14 @@ def render_main_content():
     if st.session_state.documents:
         doc_count = sum(1 for d in st.session_state.documents if d["success"])
         if doc_count > 0:
-            st.info(f"📄 **{doc_count} document(s) loaded** - Queries will use this context for better answers")
+            st.info(f"📄 **{doc_count} document(s) loaded** - Enable document context to include this text in Gemini requests")
     
     # Document context summary (will be updated after checkbox)
     doc_context = get_document_summary(st.session_state.documents) if st.session_state.documents else "No documents uploaded."
     
+    st.caption("SQL generation sends your question and database column metadata to Gemini. "
+               "Document text and result rows are shared only when enabled below.")
+
     # Query Input
     st.markdown("### 💬 Ask Your Question")
     
@@ -269,10 +272,13 @@ def render_main_content():
         execute_btn = st.button("▶️ Generate & Execute", type="secondary", use_container_width=True)
     with col3:
         if st.session_state.documents:
-            use_docs = st.checkbox("📄 Use document context", value=True, help="Include uploaded documents as context for query generation and answers")
+            use_docs = st.checkbox("📄 Use document context", value=False, help="Sends extracted uploaded-document text to Gemini")
         else:
             use_docs = False
     
+    allow_result_sharing = st.checkbox("Allow Gemini to summarize returned rows", value=False,
+        help="Sends the returned database rows, SQL and question to Gemini. Leave off for a local summary.")
+
     # Update doc_context based on checkbox
     doc_context = get_document_summary(st.session_state.documents) if (st.session_state.documents and use_docs) else "No documents uploaded."
     
@@ -305,16 +311,19 @@ def render_main_content():
                     
                     # Generate answer
                     with st.spinner("Generating answer..."):
-                        answer_result = st.session_state.sql_generator.answer_question(question, doc_context)
+                        answer = st.session_state.sql_generator.generate_answer(
+                            question, result["sql"], exec_result["data"], doc_context,
+                            allow_result_sharing=allow_result_sharing
+                        )
                     
                     # Display results
-                    render_results(exec_result, answer_result.get("answer", ""))
+                    render_results(exec_result, answer)
                     
                     # Add to chat history
                     st.session_state.chat_history.append({
                         "question": question,
                         "sql": result["sql"],
-                        "answer": answer_result.get("answer", ""),
+                        "answer": answer,
                         "data": exec_result["data"],
                         "columns": exec_result["columns"],
                         "row_count": exec_result["row_count"],
@@ -335,17 +344,18 @@ def render_main_content():
                 exec_result = st.session_state.sql_generator.execute_query(st.session_state.last_sql)
             
             if exec_result["success"]:
-                answer_result = st.session_state.sql_generator.answer_question(
-                    st.session_state.last_question, doc_context
+                answer = st.session_state.sql_generator.generate_answer(
+                    st.session_state.last_question, st.session_state.last_sql,
+                    exec_result["data"], doc_context, allow_result_sharing=allow_result_sharing
                 )
-                render_results(exec_result, answer_result.get("answer", ""))
+                render_results(exec_result, answer)
                 
                 # Add to chat history
                 from datetime import datetime
                 st.session_state.chat_history.append({
                     "question": st.session_state.last_question,
                     "sql": st.session_state.last_sql,
-                    "answer": answer_result.get("answer", ""),
+                    "answer": answer,
                     "data": exec_result["data"],
                     "columns": exec_result["columns"],
                     "row_count": exec_result["row_count"],
