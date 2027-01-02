@@ -100,6 +100,29 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(self.generator.execute_query("SELECT 1")["success"])
         self.assertFalse(Path(self.generator.db_path).exists())
 
+    def test_invalid_or_unavailable_provider_is_not_query_success(self):
+        for output in ("", "ERROR: Cannot answer with current schema"):
+            with self.subTest(output=output), patch.object(self.model,"generate_content",return_value=SimpleNamespace(text=output)):
+                result=self.generator.generate_sql("Synthetic question")
+                self.assertFalse(result["success"])
+                self.assertEqual(result["sql"],"")
+        with patch.object(self.model,"generate_content",side_effect=RuntimeError("secret-provider-diagnostic")):
+            result=self.generator.generate_sql("Synthetic question")
+            self.assertNotIn("secret-provider-diagnostic",result["error"])
+            self.assertEqual(self.generator.generate_answer("q","SELECT name FROM people",[{"name":"synthetic-private-value"}],allow_result_sharing=True),"Returned 1 row(s). See the results table for details.")
+            self.assertNotIn("students"," ".join(self.generator.suggest_queries()).lower())
+
+    def test_full_answer_pipeline_executes_safe_query_only_and_no_result_sharing(self):
+        self.model.prompts.clear()
+        result=self.generator.answer_question("Count people")
+        self.assertTrue(result["success"])
+        self.assertEqual(result["row_count"],1)
+        self.assertEqual(len(self.model.prompts),1)
+        before=self.path.read_bytes()
+        with patch.object(self.model,"generate_content",return_value=SimpleNamespace(text="DELETE FROM people")):
+            denied=self.generator.answer_question("Synthetic invalid question")
+        self.assertFalse(denied["success"])
+        self.assertEqual(self.path.read_bytes(),before)
 
 if __name__ == "__main__":
     unittest.main()
